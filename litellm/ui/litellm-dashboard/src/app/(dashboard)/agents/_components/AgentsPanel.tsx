@@ -41,6 +41,13 @@ interface AgentsResponse {
   agents: Agent[];
 }
 
+function useDiscoveryAccess(accessToken: string | null, userRole?: string) {
+  const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
+  const canRead = userRole && isProxyAdminTierRole(userRole);
+  const discoveryToken = uiConfig?.agent_discovery_enabled && canRead ? accessToken : null;
+  return { canRead, isConfigLoading, discoveryToken };
+}
+
 const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams, proposerId }) => {
   const term = useTerminology();
   const { t } = useTranslation();
@@ -54,10 +61,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
-  const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
   const [discovered, setDiscovered] = useQueryState("discovered", parseAsBoolean.withDefault(false));
-  const canRead = userRole && isProxyAdminTierRole(userRole);
-  const showDiscovery = uiConfig?.agent_discovery_enabled && canRead && accessToken;
+  const { canRead, isConfigLoading, discoveryToken } = useDiscoveryAccess(accessToken, userRole);
 
   useEffect(() => {
     let cancelled = false;
@@ -167,7 +172,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
         </PageHeaderTitle>
         <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
       </PageHeader>
-      {showDiscovery && (
+      {discoveryToken && (
         <Button
           className="self-start"
           variant="outline"
@@ -184,11 +189,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
 
   if (discovered && canRead && isConfigLoading) return <PageContent>{header}</PageContent>;
 
-  if (discovered && showDiscovery) {
+  if (discovered && discoveryToken) {
     return (
       <PageContent>
         {header}
-        <DiscoveredAgents key={accessToken} token={accessToken} canWrite={!isViewOnly && isProxyAdminRole(userRole)} />
+        <DiscoveredAgents
+          key={discoveryToken}
+          token={discoveryToken}
+          canWrite={!isViewOnly && isProxyAdminRole(userRole ?? "")}
+        />
       </PageContent>
     );
   }
