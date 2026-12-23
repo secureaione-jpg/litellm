@@ -7,6 +7,7 @@ import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
+import AgentChanges from "./AgentChanges";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
@@ -32,13 +33,15 @@ interface AgentsPanelProps {
   userRole?: string;
   isViewOnly?: boolean;
   teams?: Team[] | null;
+  /** The signed-in user, when they may propose changes. */
+  proposerId?: string | null;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams, proposerId }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -124,6 +127,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
     refetchAgents(healthCheckEnabled);
   };
 
+  const handleDeployed = (agentId: string) => {
+    // Its open page still holds the settings from before, and could save them again.
+    setSelectedAgentId((open) => (open === agentId ? null : open));
+    refetchAgents(healthCheckEnabled);
+  };
+
   const handleDeleteClick = (agentId: string, agentName: string) => {
     setAgentToDelete({ id: agentId, name: agentName });
   };
@@ -194,12 +203,23 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
         <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
       </Alert>
 
-      {isAdmin && (
-        <div>
-          <Button onClick={handleAddAgent} disabled={!accessToken}>
-            <Plus />
-            {t("agents.panel.addAgent")}
-          </Button>
+      {(isAdmin || proposerId) && (
+        <div className="flex flex-wrap gap-2">
+          {isAdmin && (
+            <Button onClick={handleAddAgent} disabled={!accessToken}>
+              <Plus />
+              {t("agents.panel.addAgent")}
+            </Button>
+          )}
+          {proposerId && (
+            <AgentChanges
+              admin={isProxyAdminRole(userRole ?? "")}
+              userId={proposerId}
+              agents={agentsList}
+              teams={teams ?? []}
+              onDeployed={handleDeployed}
+            />
+          )}
         </div>
       )}
 
@@ -215,6 +235,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isView
           agents={agentsList}
           isLoading={isLoading}
           isAdmin={isAdmin}
+          canPropose={Boolean(proposerId)}
           healthCheckEnabled={healthCheckEnabled}
           isHealthCheckLoading={isHealthCheckLoading}
           onHealthCheckToggle={handleHealthCheckToggle}

@@ -32,6 +32,12 @@ vi.mock("./add_agent_form", () => ({
   default: () => <div data-testid="add-agent-form" />,
 }));
 
+vi.mock("./AgentChanges", () => ({
+  default: ({ onDeployed }: { onDeployed: (agentId: string) => void }) => (
+    <button onClick={() => onDeployed("agent-1")}>Deploy</button>
+  ),
+}));
+
 vi.mock("./agent_info", () => ({
   default: () => <div data-testid="agent-info" />,
 }));
@@ -61,6 +67,18 @@ describe("AgentsPanel", () => {
       expect(await screen.findByRole("switch")).toBeVisible();
     },
   );
+
+  it("keeps change requests on the registered view when discovery is on too", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" proposerId="sam" />);
+    expect(await screen.findByRole("button", { name: "Deploy" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Discovered" }));
+    expect(await screen.findByText("Cloud inventory")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Registered" }));
+    expect(await screen.findByRole("button", { name: "Deploy" })).toBeVisible();
+  });
 
   it("opens a discovered link without showing the registered agents first", async () => {
     uiConfig.agent_discovery_enabled = true;
@@ -373,5 +391,17 @@ describe("AgentsPanel", () => {
     await act(async () => {
       resolveRefetch({ agents });
     });
+  });
+
+  it("closes the page of an agent once a change to it is deployed", async () => {
+    vi.mocked(networking.getAgentsList).mockResolvedValue({
+      agents: [{ agent_id: "agent-1", agent_name: "Invoice reader", litellm_params: {} }],
+    } as never);
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" proposerId="sam" />);
+    await userEvent.click(await screen.findByText("agent-1"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Deploy" }));
+
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
   });
 });
