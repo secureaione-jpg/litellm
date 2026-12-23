@@ -1,37 +1,64 @@
-"""The named accounts of MCP servers, as the server endpoints save them.
+"""The named accounts of MCP servers, as the server endpoints save and show them.
 
-A secret left out of a listed account keeps the stored one, unless its auth type or token_url changed.
+A secret left out of a listed account keeps the stored one, unless its auth type or token_url changed. Answers
+never carry a secret or a client id, and only an admin view is shown accounts at all. Reads go to the writer.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, TypeAlias
+from itertools import chain
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
+from litellm._logging import verbose_proxy_logger
+from litellm.models.mcp_server import AssignedHolders, Holder, LiteLLM_MCPServerTable, ProfileView
 from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.mcp_server.auth_profile_selection import takes_profiles
-from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles
 from litellm.proxy.mcp_server.stored_auth_profiles import (
     MissingSigningKey,
     ProfileEncryptionFailed,
     encrypt_auth_profiles,
     ids_with_lost_secrets,
 )
-from litellm.types.mcp_server.auth_profile import profile_id_key
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile, profile_id_key
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
 
 if TYPE_CHECKING:
     from prisma import models as prisma_db_models
 
     from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.proxy.utils import PrismaClient
 
+UNREADABLE_PROFILES: Final = "unreadable"
+MAX_LISTED_HOLDERS: Final = 100
 _JSON: Final = TypeAdapter(object)
 _LIST: Final = TypeAdapter(tuple[object, ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
+_VIEW: Final = TypeAdapter(ProfileView)
 _LOCK: Final = 'SELECT additional_auth::text AS stored FROM "LiteLLM_MCPServerTable" WHERE server_id = $1 FOR UPDATE'
 _WRITE: Final = 'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = $1::jsonb WHERE server_id = $2'
+# Names the column, unlike the load: a column that can't be read must never show as "no accounts".
+_READ: Final = (
+    'SELECT server_id, additional_auth::text AS stored FROM "LiteLLM_MCPServerTable" '
+    "WHERE server_id = ANY($1::text[]) AND additional_auth IS NOT NULL"
+)
+_ROWS: Final = 'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id = ANY($1::text[])'
+# Starts from the permission rows that name an account, so the holder tables are only joined to those.
+_HELD: Final = """(
+    SELECT object_permission_id FROM "LiteLLM_ObjectPermissionTable"
+    WHERE lower(mcp_auth_profiles ->> $1) IN (SELECT lower(jsonb_array_elements_text($2::jsonb)))) AS held
+JOIN (
+    SELECT 'key' AS kind, token AS id, object_permission_id FROM "LiteLLM_VerificationToken"
+    UNION ALL SELECT 'team', team_id, object_permission_id FROM "LiteLLM_TeamTable"
+    UNION ALL SELECT 'agent', agent_id, object_permission_id FROM "LiteLLM_AgentsTable") AS holder
+USING (object_permission_id)"""
+_HOLDERS: Final = f"SELECT kind, id FROM {_HELD} ORDER BY kind, id LIMIT $3"
+_HOLDER_COUNT: Final = f"SELECT count(*) AS total FROM {_HELD}"
 
 
 class AccountsRefused(HTTPException):
@@ -166,6 +193,10 @@ class AccountsWrite:
     saved: list[ReplacedProfiles] = field(default_factory=list)  # mutable-ok: the write reports back
 
     @property
+    def removed(self) -> tuple[str, ...]:
+        return tuple(chain.from_iterable(outcome.removed for outcome in self.saved))
+
+    @property
     def changed(self) -> bool:
         return any(outcome.changed for outcome in self.saved)
 
@@ -180,3 +211,91 @@ class AccountsWrite:
         if not isinstance(outcome, ReplacedProfiles):
             raise replace_refusal_error(outcome)
         self.saved.append(outcome)
+
+
+async def read_auth_profiles(
+    client: "PrismaClient", server_ids: Iterable[str]
+) -> Mapping[str, tuple[ProfileView, ...] | Literal["unreadable"]]:
+    """The accounts of each server with a stored set. An emptied set is () and a server that never had one is left out."""
+    found: Final = await client.writer_db.query_raw(_READ, list(server_ids))
+    return {str(row["server_id"]): _views(str(row["server_id"]), row["stored"]) for row in found}
+
+
+def _views(server_id: str, column: object) -> tuple[ProfileView, ...] | Literal["unreadable"]:
+    profiles: Final = parse_auth_profiles(server_id, _JSON.validate_json(str(column)) or ())
+    if isinstance(profiles, InvalidAuthProfiles):
+        return UNREADABLE_PROFILES
+    return _profile_views(profiles)
+
+
+def _profile_views(profiles: Iterable[MCPAuthProfile]) -> tuple[ProfileView, ...]:
+    return tuple(_VIEW.validate_python(profile.model_dump()) for profile in profiles)
+
+
+async def show_accounts(
+    client: "PrismaClient | None",
+    caller: UserAPIKeyAuth,
+    servers: Sequence[LiteLLM_MCPServerTable],
+    configured: Mapping[str, MCPServer],
+) -> Sequence[LiteLLM_MCPServerTable]:
+    """The servers with their accounts for an admin view, unchanged for anyone else.
+
+    A server with a database row shows that row's accounts, and one only in ``configured`` shows its YAML entry's.
+    """
+    if not user_api_key_has_admin_view(caller):
+        return servers
+    asked: Final = tuple(server.server_id for server in servers)
+    accounts: Final = await _accounts_of(client, asked, configured)
+    return tuple(server.model_copy(update={"additional_auth": accounts.get(server.server_id)}) for server in servers)
+
+
+async def _accounts_of(
+    client: "PrismaClient | None", server_ids: Sequence[str], configured: Mapping[str, MCPServer]
+) -> Mapping[str, tuple[ProfileView, ...] | Literal["unreadable"]]:
+    from_yaml: Final = {
+        server_id: _profile_views(entry.additional_auth)
+        for server_id, entry in configured.items()
+        if entry.additional_auth
+    }
+    if client is None:
+        return from_yaml
+    try:
+        stored: Final = await read_auth_profiles(client, server_ids)
+        rows: Final = await client.writer_db.query_raw(_ROWS, list(from_yaml.keys() & set(server_ids)))
+    except Exception as exc:  # noqa: BLE001  # an answer never fails for the accounts it shows
+        verbose_proxy_logger.warning("MCP server accounts could not be read: %s", type(exc).__name__)
+        # Never "no accounts": a save from that answer would delete the stored ones.
+        return dict.fromkeys(server_ids, UNREADABLE_PROFILES)
+    in_database: Final = frozenset(str(row["server_id"]) for row in rows)
+    return {**{key: value for key, value in from_yaml.items() if key not in in_database}, **stored}
+
+
+async def read_assigned_holders(
+    client: "PrismaClient", server_id: str, account_ids: Iterable[str], *, limit: int = MAX_LISTED_HOLDERS
+) -> AssignedHolders:
+    """The keys, teams and agents assigned to any of these accounts: the first ``limit`` and the total."""
+    accounts: Final = _JSON.dump_json(tuple(account_ids)).decode()
+    rows: Final = await client.writer_db.query_raw(_HOLDERS, server_id, accounts, limit)
+    # Only a full page can leave holders out, so only then are they counted.
+    total: Final = (
+        len(rows)
+        if len(rows) < limit
+        else TypeAdapter(int).validate_python(
+            (await client.writer_db.query_raw(_HOLDER_COUNT, server_id, accounts))[0]["total"]
+        )
+    )
+    return AssignedHolders(TypeAdapter(tuple[Holder, ...]).validate_python(rows), total)
+
+
+async def with_assigned_holders(
+    client: "PrismaClient", server: LiteLLM_MCPServerTable, removed: Sequence[str]
+) -> LiteLLM_MCPServerTable:
+    """The answer of an edit, listing who is still assigned to an account it removed."""
+    if not removed:
+        return server
+    try:
+        broken: Final = await read_assigned_holders(client, server.server_id, removed)
+    except Exception as exc:  # noqa: BLE001  # the edit is saved, so it answers as saved
+        verbose_proxy_logger.warning("MCP account holders could not be read: %s", type(exc).__name__)
+        return server
+    return server.model_copy(update={"broken_assignments": broken}) if broken.total else server

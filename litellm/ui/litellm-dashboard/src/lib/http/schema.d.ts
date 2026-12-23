@@ -30444,6 +30444,16 @@ export interface components {
          */
         ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
         /**
+         * AssignedHolders
+         * @description The first holders still assigned to a removed account, and how many there are.
+         */
+        AssignedHolders: {
+            /** Holders */
+            holders: components["schemas"]["Holder"][];
+            /** Total */
+            total: number;
+        };
+        /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
          */
@@ -38890,6 +38900,16 @@ export interface components {
              */
             vault_token?: string | null;
         };
+        /** Holder */
+        Holder: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "team" | "agent";
+        };
         /** HttpxBlobType */
         HttpxBlobType: {
             /** Data */
@@ -40504,6 +40524,8 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /** Additional Auth */
+            additional_auth?: components["schemas"]["ProfileView"][] | "unreadable" | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -40532,6 +40554,7 @@ export interface components {
              * @default true
              */
             available_on_public_internet: boolean;
+            broken_assignments?: components["schemas"]["AssignedHolders"] | null;
             /** Byok Api Key Help Url */
             byok_api_key_help_url?: string | null;
             /** Byok Description */
@@ -43607,6 +43630,11 @@ export interface components {
              */
             value: string;
         };
+        /**
+         * MCPAuth
+         * @enum {string}
+         */
+        MCPAuth: "none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate";
         /** MCPCatalogInstallRequest */
         MCPCatalogInstallRequest: {
             /**
@@ -48654,6 +48682,23 @@ export interface components {
                 number,
                 number
             ];
+        };
+        /**
+         * ProfileView
+         * @description A named account as answers show it: never a secret or a client id.
+         */
+        ProfileView: {
+            auth_type: components["schemas"]["MCPAuth"];
+            /** Id */
+            id: string;
+            /** Oauth2 Flow */
+            oauth2_flow?: "client_credentials" | null;
+            /** Scopes */
+            scopes?: string[] | null;
+            /** Token Endpoint Auth Method */
+            token_endpoint_auth_method?: ("client_secret_basic" | "client_secret_post") | null;
+            /** Token Url */
+            token_url?: string | null;
         };
         /** Prompt */
         Prompt: {

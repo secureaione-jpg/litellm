@@ -142,7 +142,13 @@ async def test_a_server_entry_holds_no_account(rows: list[LiteLLM_AuditLogs], mo
     write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(removed=("planted-gone",), changed=True)])
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"), accounts=write)
     assert record is not None
-    server: Final = LiteLLM_MCPServerTable(server_id="server", transport="http")
+    server: Final = LiteLLM_MCPServerTable.model_validate(
+        {
+            "server_id": "server",
+            "transport": "http",
+            "additional_auth": ({"id": "planted-account", "auth_type": "bearer_token"},),
+        }
+    )
     record("server", server, server.model_copy(update={"description": "new"}))
     await drain_audit_tasks()
 
