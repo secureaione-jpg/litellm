@@ -28,6 +28,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -1155,6 +1156,7 @@ from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
+    LateStreamChunkHookWatch,
     PrismaClient,
     ProxyLogging,
     ProxyUpdateSpend,
@@ -11782,11 +11784,13 @@ async def _apply_streaming_chunk_hooks(
         str_so_far=str_so_far if str_so_far else None,
     )
 
-    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-        response_str: Final = litellm.get_response_string(response_obj=chunk)
-        str_so_far += response_str
+    return chunk, str_so_far + _model_chunk_text(chunk)
 
-    return chunk, str_so_far
+
+def _model_chunk_text(chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    return ""
 
 
 def _format_streaming_sse_chunk(chunk: object) -> str | bytes:
@@ -12102,11 +12106,11 @@ async def async_data_generator(
         # ``async_post_call_streaming_iterator_hook`` or has
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
         # and calls ``async_post_call_streaming_hook``) is only needed when
-        # there is an active CustomGuardrail or a class that overrides the
-        # per-chunk hook. Coalescing them into a single flag forced wasted
+        # a class overrides the per-chunk hook. Coalescing them into a single flag forced wasted
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
+        needs_per_chunk_hook = proxy_logging_obj.needs_per_chunk_streaming_hook()  # rebind-ok: can turn on mid-stream
+        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=needs_per_chunk_hook)
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
@@ -12145,6 +12149,11 @@ async def async_data_generator(
                 continue
             chunk = item
             chunk_received_at = time.perf_counter()
+            if not needs_per_chunk_hook:
+                text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, _model_chunk_text)
+                if text_before_hook is not None:
+                    needs_per_chunk_hook = True
+                    _str_so_far = text_before_hook
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
@@ -13596,8 +13605,11 @@ class ProxyStartupEvent:
                 default_days=lambda: configured_key_expiry_alert_days(current_general_settings()),
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
             )
-        except Exception:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
-            verbose_proxy_logger.exception("Failed to set up key expiry alert job")
+        except Exception as e:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
+            if isinstance(e, ModuleNotFoundError) and e.name == "litellm_enterprise":
+                verbose_proxy_logger.debug("Enterprise package not installed, skipping key expiry alerts")
+            else:
+                verbose_proxy_logger.exception("Failed to set up key expiry alert job")
             return None
 
     @classmethod
@@ -18277,6 +18289,14 @@ async def non_admin_all_models(
     return unique_models
 
 
+def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str | None]]:
+    for deployment in deployments:
+        model_id: object = deployment.get("model_info", {}).get("id")
+        owning_team: object = deployment.get("model_info", {}).get("team_id")
+        if isinstance(model_id, str):
+            yield model_id, owning_team if isinstance(owning_team, str) else None
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18287,32 +18307,29 @@ def _add_team_models_to_all_models(
     team_models: Final[dict[str, set[str]]] = {}
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
+    deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
+    any_team_reaches_every_model: Final = any(
+        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
+    )
+    deployment_ids_and_owning_teams: Final = tuple(
+        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
+    )
 
     for team_object in team_db_objects_typed:
         if (
             not team_object.models  # None or empty list = all model access
             or SpecialModelNames.all_proxy_models.value in team_object.models
         ):
-            model_list = registry.deployments()
-            if model_list is not None:
-                for model in model_list:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is None:
-                        continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None or team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+            for model_id, team_model_id in deployment_ids_and_owning_teams:
+                if team_model_id is None or team_model_id in team_object.team_id:
+                    team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             resolved_model_names = get_team_models(
                 team_models=team_object.models,
                 proxy_model_list=proxy_model_list,
                 model_access_groups=model_access_groups,
+                deployed_model_names=deployed_model_names,
             )
             for model_name in resolved_model_names:
                 _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)

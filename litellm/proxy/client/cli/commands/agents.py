@@ -831,11 +831,29 @@ class _OpenCodeProvider(LiteLLMBaseModel):
     models: Mapping[str, _OpenCodeModel]
 
 
-class _OpenCodeConfig(LiteLLMBaseModel):
-    provider: Mapping[str, _OpenCodeProvider]
-
-
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
+_OPENCODE_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
+_NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def _inherited_opencode_config(base_env: Mapping[str, str]) -> Mapping[str, JsonValue] | ModelSyncSkipped:
+    """The OPENCODE_CONFIG_CONTENT to add the proxy's provider to, or why it has to stay as it is."""
+    content: Final = base_env.get(OPENCODE_CONFIG_CONTENT_ENV, "")
+    if not content.strip():
+        return _NO_OPENCODE_CONFIG
+    try:
+        config: Final = _OPENCODE_CONFIG_ADAPTER.validate_json(content)
+    except ValidationError:
+        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and is not a plain JSON object")
+    for key in ("provider", "providers"):
+        providers = config.get(key, {})
+        if not isinstance(providers, dict):
+            return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and its `{key}` is not an object")
+        if OPENCODE_PROVIDER_ID in providers:
+            return ModelSyncSkipped(
+                f"{OPENCODE_CONFIG_CONTENT_ENV} already defines the `{OPENCODE_PROVIDER_ID}` provider"
+            )
+    return config
 
 
 def _reasoning_efforts(model_id: str, groups: Mapping[str, ModelLimits]) -> tuple[str, ...] | None:
@@ -870,7 +888,10 @@ def _opencode_model_entry(model: ListedModel, groups: Mapping[str, ModelLimits])
 
 
 def opencode_provider_config(
-    base_url: str, models: Sequence[ListedModel], groups: Mapping[str, ModelLimits] = _NO_GROUPS
+    base_url: str,
+    models: Sequence[ListedModel],
+    groups: Mapping[str, ModelLimits] = _NO_GROUPS,
+    inherited: Mapping[str, JsonValue] = _NO_OPENCODE_CONFIG,
 ) -> str:
     """OPENCODE_CONFIG_CONTENT declaring the proxy as OpenCode provider `litellm`.
 
@@ -880,6 +901,7 @@ def opencode_provider_config(
     it never lands in the config text. OpenCode merges this inline config over
     the user's own files, leaving unrelated keys and providers untouched.
     `groups` is /model_group/info by model group, where the reasoning efforts come from.
+    `inherited` is the inline config the launch already had, whose settings and other providers are kept.
     """
     chat_models: Final = _chat_models(models)
     provider: Final = _OpenCodeProvider(
@@ -891,8 +913,12 @@ def opencode_provider_config(
         ),
         models=MappingProxyType({m.id: _opencode_model_entry(m, groups) for m in chat_models}),
     )
-    config: Final = _OpenCodeConfig(provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider}))
-    return config.model_dump_json(exclude_none=True)
+    inherited_providers: Final = inherited.get("provider")
+    providers: Final = {
+        **(inherited_providers if isinstance(inherited_providers, dict) else {}),
+        OPENCODE_PROVIDER_ID: provider.model_dump(mode="json", exclude_none=True),
+    }
+    return json.dumps({**inherited, "provider": providers}, separators=(",", ":"), ensure_ascii=False)
 
 
 def opencode_model_sync_env(
@@ -906,17 +932,21 @@ def opencode_model_sync_env(
 
     Fetches /v1/models with the key, and /model_group/info for each model's reasoning
     efforts, and packs them into OPENCODE_CONFIG_CONTENT.
-    An OPENCODE_CONFIG_CONTENT already in the environment is left alone, and a
+    An OPENCODE_CONFIG_CONTENT already in the environment keeps its settings and gains
+    the provider, unless it defines `litellm` itself or is not plain JSON, and a
     failed fetch is reported rather than raised: OpenCode still launches on the
     plain OPENAI_* env, just without a synced model list.
     """
-    if OPENCODE_CONFIG_CONTENT_ENV in base_env:
-        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set")
+    inherited: Final = _inherited_opencode_config(base_env)
+    if isinstance(inherited, ModelSyncSkipped):
+        return inherited
     listing: Final = _fetch_model_listing(base_url, api_key, get=get)
     if isinstance(listing, ModelSyncSkipped):
         return listing
     groups: Final = fetch_model_limits(base_url, api_key, get=get)
-    return MappingProxyType({OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups)})
+    return MappingProxyType(
+        {OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups, inherited)}
+    )
 
 
 def copilot_model_sync_env(
@@ -1506,22 +1536,52 @@ def _subscription_option(binary: str) -> Callable[[_Decorated], _Decorated]:
     return click.option("--subscription/--no-subscription", default=None, help=_SUBSCRIPTION_HELP[binary])
 
 
+def _user_connection_option(binary: str) -> Callable[[_Decorated], _Decorated]:
+    if binary != "claude":
+        return lambda func: func
+    return click.option(
+        "--user-connection", help="Send one prompt from stdin to your connected local Claude Code login."
+    )
+
+
 def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
         name=binary,
         context_settings={"ignore_unknown_options": True},
-        short_help=f"Run {display_name} through your LiteLLM proxy",
+        short_help="Run Claude Code through LiteLLM or with a local connection"
+        if binary == "claude"
+        else f"Run {display_name} through your LiteLLM proxy",
         hidden=binary in _HIDDEN_AGENTS,
     )
     @click.option("--skip-verify", is_flag=True, default=False, help=_SKIP_VERIFY_HELP)
     @_subscription_option(binary)
+    @_user_connection_option(binary)
     @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @click.pass_context
-    def _command(ctx: click.Context, skip_verify: bool, args: Sequence[str], subscription: bool | None = None) -> None:
+    def _command(
+        ctx: click.Context,
+        skip_verify: bool,
+        args: Sequence[str],
+        subscription: bool | None = None,
+        user_connection: str | None = None,
+    ) -> None:
+        if user_connection is not None:
+            from ...credentials import CredentialsManagementClient
+            from .claude_connection import run_claude_code
+
+            if not user_connection or args or (skip_verify, subscription) != (False, None):
+                raise click.UsageError("Use --user-connection NAME alone and supply one prompt on stdin.")
+            client: Final = CredentialsManagementClient(cli_context_obj(ctx)["base_url"], resolve_api_key(ctx))
+            click.echo(run_claude_code(client, user_connection, sys.stdin.read()))
+            return
         _launch(ctx, binary, list(args), skip_verify=skip_verify, subscription=subscription)
 
     _command.help = (
-        f"Run {display_name} routed through your LiteLLM proxy.\n\n"
+        "By default, route Claude Code through your LiteLLM proxy and forward arguments to claude. "
+        "With --user-connection, LiteLLM checks your linked account and Claude Code sends a single prompt "
+        "directly to Anthropic. Supply it on stdin without other options or arguments."
+        if binary == "claude"
+        else f"Run {display_name} routed through your LiteLLM proxy.\n\n"
         f"Logs in with LiteLLM if needed, verifies your key against the proxy, "
         f"exports the env vars {binary} reads, then hands off. Any arguments are "
         f"forwarded to `{binary}`."
