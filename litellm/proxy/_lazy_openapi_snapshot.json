@@ -40419,6 +40419,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -40838,6 +40839,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -42672,6 +42676,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -43842,6 +43847,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46048,6 +46056,9 @@
       "schemas": {
         "AdminNewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46584,6 +46595,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -48630,6 +48642,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -49212,6 +49227,9 @@
         },
         "UpdateMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -51841,6 +51859,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -52260,6 +52279,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {

@@ -145,15 +145,16 @@ def has_auth_profiles(server: MCPServer) -> bool:
     return server.additional_auth is not None or server.auth_profiles_unreadable
 
 
-def _takes_profiles(server: MCPServer) -> bool:
-    return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
+def takes_profiles(transport: object, *, spec_path: object, is_byok: object) -> bool:
+    """Whether a server of this kind can have accounts: HTTP or SSE, not BYOK, not OpenAPI."""
+    return transport in (MCPTransport.http, MCPTransport.sse) and not spec_path and not is_byok
 
 
 def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) -> MCPAuthProfile | ProfileRefusal | None:
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
-    if not _takes_profiles(server):
+    if not takes_profiles(server.transport, spec_path=server.spec_path, is_byok=server.is_byok):
         return UnsupportedProfileHost(server.server_id, granted)
     if server.auth_profiles_unreadable:
         return UnreadableProfiles(server.server_id, granted)
