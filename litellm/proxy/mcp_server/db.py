@@ -50,7 +50,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     stamp_admin_oauth_url_trust,
     validate_mcp_oauth_endpoint,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -792,7 +792,7 @@ def _audit_row(
 def _report_change(
     audit: ServerChange | None,
     server_id: str,
-    replaced: "prisma_db_models.LiteLLM_MCPServerTable | None",
+    replaced: "prisma_db_models.LiteLLM_MCPServerTable | LiteLLM_MCPServerTable | None",
     written: "prisma_db_models.LiteLLM_MCPServerTable | LiteLLM_MCPServerTable | None",
 ) -> None:
     """Call once the change is committed."""
@@ -2876,6 +2876,36 @@ async def approve_mcp_server(
     return table
 
 
+async def decide_pending_mcp_server(
+    prisma_client: PrismaClient,
+    pending: LiteLLM_MCPServerTable,
+    decision: Literal[MCPApprovalStatus.active, MCPApprovalStatus.rejected],
+    touched_by: str,
+    review_notes: str | None = None,
+    audit: ServerChange | None = None,
+) -> LiteLLM_MCPServerTable | None:
+    """None when the submission was changed or decided since ``pending`` was read."""
+    if pending.updated_at is None:
+        return None
+    async with _conditional_write_transaction(prisma_client) as tx:
+        written: Final = await _update_matching_revision(
+            tx.litellm_mcpservertable,
+            pending.server_id,
+            pending.updated_at,
+            {
+                "approval_status": decision,
+                "reviewed_at": datetime.now(timezone.utc),
+                "updated_by": touched_by,
+                **({} if review_notes is None else {"review_notes": review_notes}),
+            },
+        )
+    if written is None:
+        return None
+    await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    _report_change(audit, pending.server_id, pending, written)
+    return readable_mcp_server(written)
+
+
 async def set_mcp_server_pinned_tools(
     prisma_client: PrismaClient,
     server_id: str,
@@ -2920,6 +2950,30 @@ async def reject_mcp_server(
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
+
+
+_IDENTIFIER_GRANTED: Final = """
+SELECT 1 AS granted FROM "LiteLLM_ObjectPermissionTable"
+WHERE mcp_servers && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+UNION ALL
+SELECT 1 FROM "LiteLLM_AccessGroupTable"
+WHERE access_mcp_server_ids && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+UNION ALL
+SELECT 1
+FROM "LiteLLM_MCPToolsetTable" AS toolset,
+    jsonb_array_elements(CASE jsonb_typeof(toolset.tools) WHEN 'array' THEN toolset.tools ELSE '[]' END) AS tool
+WHERE tool ->> 'server_id' = ANY($1::text[])
+UNION ALL
+SELECT 1 FROM "LiteLLM_MCPToolsetTable" WHERE toolset_name = ANY($1::text[])
+UNION ALL
+SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE mcp_access_groups && $1::text[]
+LIMIT 1
+"""
+
+
+async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:
+    """True when a grant names one of these, even if no such server exists now."""
+    return bool(await query_raw_rows(prisma_client.writer_db, _IDENTIFIER_GRANTED, list(identifiers)))
 
 
 async def get_mcp_submissions(
